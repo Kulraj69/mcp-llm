@@ -1,5 +1,5 @@
 import asyncio
-from typing import Annotated
+from typing import Annotated, List
 import os
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -12,6 +12,15 @@ from pydantic import BaseModel, Field, AnyUrl
 import markdownify
 import httpx
 import readabilipy
+import sys
+import os
+
+# Add the data directory to the path
+sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'data'))
+
+# Import visibility modules
+from database import create_db_and_tables
+from visibility_service import visibility_service
 
 # --- Load environment variables ---
 load_dotenv()
@@ -203,9 +212,216 @@ async def make_img_black_and_white(
     except Exception as e:
         raise McpError(ErrorData(code=INTERNAL_ERROR, message=str(e)))
 
+# --- Visibility Tools ---
+
+@mcp.tool(description="Add or update a tracked query for LLM visibility monitoring")
+async def add_tracking_query(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+    query: Annotated[str, Field(description="The search query to track")],
+    competitors: Annotated[list[str] | None, Field(description="List of competitor brands to monitor")] = None,
+) -> str:
+    """Add or update a tracked query for visibility monitoring"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = await visibility_service.add_tracking_query(MY_NUMBER, query, competitors)
+        return f"✅ Query tracked successfully! Query ID: {result['query_id']}"
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to add tracking query: {str(e)}"))
+
+@mcp.tool(description="List all tracked queries for the user")
+async def list_tracked_queries(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+) -> str:
+    """List all tracked queries for the user"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = visibility_service.list_tracked_queries(MY_NUMBER)
+        if not result["queries"]:
+            return "📝 No tracked queries found. Use add_tracking_query to start monitoring."
+        
+        queries_text = "\n".join([
+            f"• **{q['query_text']}** (ID: {q['id']})\n  Competitors: {', '.join(q['competitors']) if q['competitors'] else 'Auto-detect'}\n  Created: {q['created_at']}"
+            for q in result["queries"]
+        ])
+        return f"📊 **Tracked Queries:**\n\n{queries_text}"
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to list queries: {str(e)}"))
+
+@mcp.tool(description="Run visibility check for a specific query across LLM platforms")
+async def run_visibility_check(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+    query_id: Annotated[int, Field(description="ID of the tracked query to check")],
+    platforms: Annotated[List[str] | None, Field(description="List of platforms to check (default: azure_openai, perplexity)")] = None,
+) -> str:
+    """Run visibility check for a specific query"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = await visibility_service.run_visibility_check(MY_NUMBER, query_id, platforms)
+        
+        if "error" in result:
+            return f"❌ Error: {result['error']}"
+        
+        summary = result["summary"]
+        
+        # Format the response
+        response = f"🔍 **Visibility Check Results** (Run ID: {result['run_id']})\n\n"
+        
+        # Platform status
+        response += "**Platform Status:**\n"
+        for platform in summary["platforms"]:
+            status_emoji = "✅" if platform["status"] == "ok" else "❌"
+            response += f"{status_emoji} {platform['platform']}: {platform['status']}"
+            if platform.get("last_latency_ms"):
+                response += f" ({platform['last_latency_ms']}ms)"
+            response += "\n"
+        
+        # Top brands
+        if summary["top_brands"]:
+            response += f"\n**Top Brands Mentioned:** {', '.join(summary['top_brands'])}\n"
+        
+        # Share of voice
+        if summary["share_of_voice"]:
+            response += "\n**Share of Voice:**\n"
+            for sov in summary["share_of_voice"]:
+                response += f"• {sov['brand']}: {sov['overall']:.1%}\n"
+        
+        # Top citation domains
+        if summary["top_citation_domains"]:
+            response += "\n**Top Citation Domains:**\n"
+            for domain in summary["top_citation_domains"][:5]:
+                response += f"• {domain['domain']}: {domain['count']} citations\n"
+        
+        return response
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to run visibility check: {str(e)}"))
+
+@mcp.tool(description="Fetch comprehensive visibility report for a tracked query")
+async def fetch_visibility_report(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+    query_id: Annotated[int, Field(description="ID of the tracked query")],
+    range_days: Annotated[str, Field(description="Time range: 7d, 30d, or all")] = "7d",
+) -> str:
+    """Fetch visibility report for a query"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = visibility_service.fetch_visibility_report(MY_NUMBER, query_id, range_days)
+        
+        if "error" in result:
+            return f"❌ Error: {result['error']}"
+        
+        response = f"📊 **Visibility Report**\n\n"
+        response += f"**Query:** {result['query']}\n"
+        response += f"**Period:** {result['period']}\n\n"
+        
+        # Share of voice
+        if result["share_of_voice"]:
+            response += "**Share of Voice:**\n"
+            for sov in result["share_of_voice"]:
+                response += f"• {sov['brand']}: {sov['overall']:.1%}\n"
+        
+        # Sentiment
+        if result["sentiment"]:
+            response += "\n**Sentiment Analysis:**\n"
+            for sentiment in result["sentiment"]:
+                brand = sentiment["brand"]
+                pos = sentiment["positive"]
+                neu = sentiment["neutral"]
+                neg = sentiment["negative"]
+                response += f"• {brand}: 😊{pos:.1%} 😐{neu:.1%} 😞{neg:.1%}\n"
+        
+        # Top citation domains
+        if result["top_citation_domains"]:
+            response += "\n**Top Citation Domains:**\n"
+            for domain in result["top_citation_domains"][:5]:
+                response += f"• {domain['domain']}: {domain['count']} citations\n"
+        
+        # Platform status
+        if result["platform_status"]:
+            response += "\n**Platform Status:**\n"
+            for platform in result["platform_status"]:
+                status_emoji = "✅" if platform["status"] == "ok" else "❌"
+                response += f"{status_emoji} {platform['platform']}: {platform['status']}\n"
+        
+        return response
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to fetch report: {str(e)}"))
+
+@mcp.tool(description="Get platform snapshot for a specific query and platform")
+async def get_platform_snapshot(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+    query_id: Annotated[int, Field(description="ID of the tracked query")],
+    platform: Annotated[str, Field(description="Platform name (azure_openai, perplexity)")],
+    date: Annotated[str | None, Field(description="Date in YYYY-MM-DD format (optional)")] = None,
+) -> str:
+    """Get platform snapshot for a specific query and platform"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = visibility_service.get_platform_snapshot(MY_NUMBER, query_id, platform, date)
+        
+        if "error" in result:
+            return f"❌ Error: {result['error']}"
+        
+        response = f"📸 **Platform Snapshot**\n\n"
+        response += f"**Query:** {result['query']}\n"
+        response += f"**Platform:** {result['platform']}\n"
+        response += f"**Date:** {result['date']}\n\n"
+        
+        # Raw answer
+        response += f"**Raw Answer:**\n{result['raw_answer'][:500]}...\n\n"
+        
+        # Mentions
+        if result["mentions"]:
+            response += "**Brand Mentions:**\n"
+            for mention in result["mentions"]:
+                response += f"• {mention['brand']}: {mention['count']} mentions (first at position {mention['first_index']})\n"
+        
+        # Citations
+        if result["citations"]:
+            response += "\n**Citations:**\n"
+            for citation in result["citations"][:5]:
+                response += f"• {citation['domain']}: {citation['count']} citations\n"
+        
+        return response
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to get snapshot: {str(e)}"))
+
+@mcp.tool(description="Run visibility check for all tracked queries (helper for automation)")
+async def run_all_today(
+    bearer_token: Annotated[str, Field(description="Authentication token")],
+) -> str:
+    """Run visibility check for all tracked queries"""
+    if bearer_token != TOKEN:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Invalid bearer token"))
+    
+    try:
+        result = await visibility_service.run_all_today(MY_NUMBER)
+        
+        if result["run_ids"]:
+            return f"✅ Successfully ran {len(result['run_ids'])} visibility checks. Run IDs: {', '.join(map(str, result['run_ids']))}"
+        else:
+            return "ℹ️ No tracked queries found to run visibility checks on."
+    except Exception as e:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to run all checks: {str(e)}"))
+
 # --- Run MCP Server ---
 async def main():
     print("🚀 Starting MCP server on http://0.0.0.0:8086")
+    
+    # Initialize database
+    print("📊 Initializing database...")
+    create_db_and_tables()
+    print("✅ Database initialized successfully!")
+    
     await mcp.run_async("streamable-http", host="0.0.0.0", port=8086)
 
 if __name__ == "__main__":
